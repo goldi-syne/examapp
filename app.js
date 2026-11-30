@@ -100,6 +100,7 @@
       if (!text.trim()) throw new Error('No text found in this file. It may be a scanned PDF (image). Scanned papers are not supported yet.');
       parsed = QuestionParser.parseQuestions(text);
       if (!parsed.length) throw new Error('Could not find any questions. Questions should be numbered (1. / Q1. / Q.1) with options (a) (b) (c) (d).');
+      applyPaperRules(QuestionParser.detectMeta(text), parsed.length);
       renderPreview();
       show('preview');
     } catch (e) {
@@ -111,13 +112,34 @@
     }
   });
 
+  // Use the rules printed on the paper (time, total marks, negative marking) when found.
+  let detectedNote = '';
+  function applyPaperRules(meta, count) {
+    const found = [];
+    if (meta.minutes) {
+      $('dur-h').value = Math.floor(meta.minutes / 60);
+      $('dur-m').value = meta.minutes % 60;
+      found.push(durationLabel());
+    }
+    if (meta.totalMarks && count) {
+      $('marks-correct').value = +(meta.totalMarks / count).toFixed(2);
+      found.push(`${meta.totalMarks} marks`);
+    }
+    if (meta.negative) {
+      $('marks-wrong').value = +((+$('marks-correct').value || 1) * meta.negative).toFixed(2);
+      found.push(`${meta.negative === 0.25 ? '¼' : '⅓'} negative marking`);
+    }
+    detectedNote = found.length ? `Read from the paper: ${found.join(', ')}. ` : '';
+  }
+
   /* ---------------- Preview screen ---------------- */
   function renderPreview() {
     const withAns = parsed.filter((q) => q.answer >= 0).length;
     const bad = parsed.filter((q) => q.options.length < 2).length;
     $('preview-title').textContent = $('exam-name').value || 'Review questions';
     $('preview-summary').textContent =
-      `${parsed.length} questions found · ${withAns} with answers · Duration ${durationLabel()}`;
+      `${parsed.length} questions found · ${withAns} with answers · Duration ${durationLabel()} · ` +
+      `+${$('marks-correct').value} / −${$('marks-wrong').value} per question. ${detectedNote}`;
     const warn = $('preview-warning');
     const msgs = [];
     if (bad) msgs.push(`${bad} question(s) have fewer than 2 options (highlighted). Remove them or fix the file.`);
