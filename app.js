@@ -134,6 +134,12 @@
 
   /* ---------------- Preview screen ---------------- */
   function renderPreview() {
+    renderPreviewSummary();
+    renderPreviewList();
+  }
+
+  // Summary + warnings only (cheap; used when an answer is picked so the list keeps its scroll)
+  function renderPreviewSummary() {
     const withAns = parsed.filter((q) => q.answer >= 0).length;
     const bad = parsed.filter((q) => q.options.length < 2).length;
     $('preview-title').textContent = $('exam-name').value || 'Review questions';
@@ -146,7 +152,10 @@
     if (withAns < parsed.length) msgs.push(`${parsed.length - withAns} question(s) have no answer key, so they can't be scored. You can pick the correct answer below.`);
     warn.innerHTML = msgs.map(esc).join('<br>');
     warn.classList.toggle('hidden', !msgs.length);
+    $('btn-start').disabled = !parsed.some((q) => q.options.length >= 2);
+  }
 
+  function renderPreviewList() {
     $('preview-list').innerHTML = parsed.map((q, i) => `
       <div class="pq ${q.options.length < 2 ? 'bad' : ''}">
         <div class="pq-top">
@@ -172,7 +181,11 @@
   });
   $('preview-list').addEventListener('change', (e) => {
     const i = e.target.dataset.ans;
-    if (i !== undefined) { parsed[+i].answer = +e.target.value; renderPreview(); }
+    if (i === undefined) return;
+    parsed[+i].answer = +e.target.value;
+    // highlight the chosen answer in this card only
+    e.target.closest('.pq').querySelectorAll('ul.plain li').forEach((li, j) => li.classList.toggle('correct', j === parsed[+i].answer));
+    renderPreviewSummary();
   });
   $('btn-back').addEventListener('click', () => show('upload'));
   $('btn-start').addEventListener('click', () => startExam(parsed));
@@ -189,23 +202,34 @@
   }
 
   /* ---------------- Exam ---------------- */
-  function startExam(questions) {
+  // opts (for practice sets): { name, durMs, plus, minus, subjects, noShuffle }
+  function startExam(questions, opts = {}) {
     let qs = questions.filter((q) => q.options.length >= 2).map((q) => ({ ...q }));
-    if ($('shuffle').checked) {
-      for (let i = qs.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [qs[i], qs[j]] = [qs[j], qs[i]]; }
+    // tag subjects in paper order (subjects come in blocks), before any shuffling
+    let subjects = opts.subjects || Analytics.classifyPaper(qs);
+    if ($('shuffle').checked && !opts.noShuffle) {
+      for (let i = qs.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [qs[i], qs[j]] = [qs[j], qs[i]];
+        [subjects[i], subjects[j]] = [subjects[j], subjects[i]];
+      }
     }
-    const dur = durationMs();
+    const dur = opts.durMs !== undefined ? opts.durMs : durationMs();
     S = {
-      name: $('exam-name').value || 'Practice Exam',
+      name: opts.name || $('exam-name').value || 'Practice Exam',
       questions: qs,
+      subjects,
       responses: qs.map(() => -1),
       status: qs.map(() => 'not-visited'),
+      qTime: qs.map(() => 0), // ms spent on each question
       current: 0,
-      plus: +$('marks-correct').value || 0,
-      minus: Math.abs(+$('marks-wrong').value || 0),
+      plus: opts.plus !== undefined ? opts.plus : +$('marks-correct').value || 0,
+      minus: opts.minus !== undefined ? opts.minus : Math.abs(+$('marks-wrong').value || 0),
       start: Date.now(),
       end: dur ? Date.now() + dur : null,
       submitted: false,
+      mistakePractice: !!opts.mistakePractice,
+      practice: !!(opts.practice || opts.mistakePractice),
     };
     S.status[0] = 'not-answered';
     save();
@@ -223,6 +247,8 @@
       lang.options[2].textContent = langName(bi.alt.text) + ' only';
       lang.value = S.lang || 'both';
     }
+    if (!S.qTime) S.qTime = S.questions.map(() => 0);
+    S.lastSwitch = Date.now(); // time while the page was closed is not counted
     show('exam');
     renderQuestion();
     clearInterval(timerHandle);
@@ -230,7 +256,17 @@
     timerHandle = setInterval(tick, 1000);
   }
 
+  // add the time since the last switch to the question on screen
+  function trackTime() {
+    if (!S || S.submitted || !S.qTime) return;
+    const now = Date.now();
+    S.qTime[S.current] += now - (S.lastSwitch || now);
+    S.lastSwitch = now;
+  }
+
+  let tickCount = 0;
   function tick() {
+    if (++tickCount % 5 === 0) { trackTime(); save(); }
     const box = $('timer').parentElement;
     if (!S.end) { $('timer').textContent = '∞'; return; }
     const left = Math.max(0, S.end - Date.now());
@@ -279,6 +315,7 @@
 
   function goTo(i) {
     if (i < 0 || i >= S.questions.length) return;
+    trackTime();
     S.current = i;
     if (S.status[i] === 'not-visited') S.status[i] = 'not-answered';
     pending = -1;
@@ -349,8 +386,10 @@
   function finish() {
     if (!S || S.submitted) return;
     clearInterval(timerHandle);
+    trackTime();
     S.submitted = true;
     S.finishedAt = Date.now();
+    Analytics.record(S); // history + mistake notebook, on this device only
     save();
     renderResult();
     show('result');
@@ -385,8 +424,59 @@
       card(correct, 'Correct') + card(wrong, 'Wrong') + card(skipped, 'Not attempted') +
       card(accuracy + '%', 'Accuracy') + card(tookLabel, 'Time taken') +
       (scorable < n ? card(n - scorable, 'No answer key') : '');
+    $('result-analysis').innerHTML = Analytics.resultHTML(S);
     renderReview();
   }
+
+  // Practice set from this result: wrong, or wrong + not attempted
+  $('result-analysis').addEventListener('click', (e) => {
+    const go = e.target.closest('[data-goto]');
+    if (go) {
+      reviewFilter = 'all';
+      renderReview();
+      const el = $('rq-' + go.dataset.goto);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+    const p = e.target.closest('[data-practice]');
+    if (!p) return;
+    const want = p.dataset.practice === 'wrong' ? ['wrong'] : ['wrong', 'skipped'];
+    const idx = S.questions.map((_, i) => i).filter((i) => want.includes(outcome(i)));
+    if (!idx.length) return;
+    const perQ = S.end ? (S.end - S.start) / S.questions.length : 60000;
+    reviewFilter = 'all';
+    startExam(idx.map((i) => S.questions[i]), {
+      name: S.name.replace(/ – practice$/, '') + ' – practice',
+      durMs: Math.ceil((perQ * idx.length) / 60000) * 60000,
+      plus: S.plus, minus: S.minus, practice: true,
+      subjects: idx.map((i) => (S.subjects ? S.subjects[i] : 'Other')),
+    });
+  });
+
+  /* ---------------- My Progress ---------------- */
+  let mistakeFilter = 'all';
+  function renderProgress() {
+    $('progress-body').innerHTML = Analytics.progressHTML(mistakeFilter);
+    Analytics.wireChart($('progress-body'));
+  }
+  document.querySelectorAll('[data-nav]').forEach((b) => b.addEventListener('click', () => {
+    if (b.dataset.nav === 'progress') { renderProgress(); show('progress'); }
+    else show('upload');
+  }));
+  $('progress-body').addEventListener('click', (e) => {
+    const t = e.target.closest('button');
+    if (!t) return;
+    if (t.dataset.delAttempt) { Analytics.deleteAttempt(t.dataset.delAttempt); renderProgress(); }
+    else if (t.dataset.delMistake) { Analytics.deleteMistake(t.dataset.delMistake); renderProgress(); }
+    else if (t.dataset.mfilter) { mistakeFilter = t.dataset.mfilter; renderProgress(); }
+    else if (t.hasAttribute('data-clear-all')) {
+      if (confirm('Delete all your test history and the mistake notebook from this device?')) { Analytics.clearAll(); renderProgress(); }
+    } else if (t.dataset.practiceMistakes) {
+      const qs = Analytics.mistakesFor(t.dataset.practiceMistakes);
+      if (!qs.length) return;
+      startExam(qs, { name: 'Mistake notebook practice', durMs: qs.length * 60000, plus: 1, minus: 0, subjects: qs.map(Analytics.classify), noShuffle: true, mistakePractice: true });
+    }
+  });
 
   function renderReview() {
     document.querySelectorAll('#review-filters .chip').forEach((c) => c.classList.toggle('active', c.dataset.f === reviewFilter));
@@ -394,8 +484,8 @@
     $('review-list').innerHTML = S.questions.map((q, i) => {
       const o = outcome(i);
       if (reviewFilter !== 'all' && o !== reviewFilter) return '';
-      return `<div class="rq ${o}">
-        <div class="row gap"><strong>Q${i + 1}.</strong><span class="badge ${o === 'unscored' ? 'skipped' : o}">${badge[o]}</span></div>
+      return `<div class="rq ${o}" id="rq-${i}">
+        <div class="row gap"><strong>Q${i + 1}.</strong>${S.subjects ? `<span class="muted small">${esc(S.subjects[i])}</span>` : ''}<span class="badge ${o === 'unscored' ? 'skipped' : o}">${badge[o]}</span></div>
         <div class="pq-text">${esc(q.text)}</div>
         ${q.alt ? `<div class="pq-text pq-alt">${esc(q.alt.text)}</div>` : ''}
         <ul class="plain">${q.options.map((opt, j) => {
