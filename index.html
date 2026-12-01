@@ -2,7 +2,13 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#1f4e9c" />
+  <meta name="description" content="Turn any question paper (PDF, Word, photo) into a timed CBT mock exam. Works offline, nothing is uploaded." />
+  <link rel="icon" href="icons/icon-192.png" type="image/png" />
+  <link rel="apple-touch-icon" href="icons/icon-180.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="ExamPortal" />
   <title>ExamPortal – Turn any question paper into a live exam</title>
   <link rel="stylesheet" href="styles.css" />
   <!-- PDF + Word readers (bundled locally, works offline).
@@ -21,16 +27,17 @@
 <section id="screen-upload" class="screen active">
   <header class="topbar"><div class="brand">ExamPortal</div>
     <div class="row gap"><span class="tag hide-mobile">UPSC · MPSC · SSC · Banking · Railways</span>
+      <button id="btn-install" class="nav-btn hidden">⬇ Install app</button>
       <button class="nav-btn" data-nav="progress">📊 My Progress</button></div></header>
   <main class="container">
     <h1>Practise any paper like the real exam</h1>
-    <p class="muted">Upload a question paper (PDF, Word or text). We convert it into an online test with a timer, a question palette and instant results.</p>
+    <p class="muted">Upload a question paper (PDF, Word, text — or photos of the pages). We convert it into an online test with a timer, a question palette and instant results.</p>
 
     <label id="dropzone" class="dropzone">
-      <input type="file" id="file-input" accept=".pdf,.docx,.txt" hidden />
+      <input type="file" id="file-input" accept=".pdf,.docx,.txt,image/*" multiple hidden />
       <div class="dz-icon">📄</div>
       <div><strong>Click to upload</strong> or drag &amp; drop</div>
-      <div class="muted small">.pdf, .docx or .txt</div>
+      <div class="muted small">.pdf, .docx, .txt — or photos / scans of the paper (select all pages together)</div>
       <div id="file-name" class="file-name"></div>
     </label>
 
@@ -38,6 +45,11 @@
       <div class="field wide">
         <label for="exam-name">Exam name</label>
         <input id="exam-name" type="text" placeholder="e.g. UPSC Prelims Mock 1" />
+      </div>
+      <div class="field wide">
+        <label>Exam pattern</label>
+        <div id="presets" class="row gap wrap"></div>
+        <p id="preset-note" class="muted small preset-note"></p>
       </div>
       <div class="field">
         <label>Duration</label>
@@ -61,7 +73,8 @@
 
     <div id="upload-error" class="error hidden"></div>
     <button id="btn-parse" class="btn primary big" disabled>Convert to Exam →</button>
-    <p class="muted small center">Your file stays on your device. Nothing is uploaded to a server.</p>
+    <div id="parse-progress" class="parse-progress hidden"><div class="pp-bar"><span id="pp-fill"></span></div><div id="pp-text" class="muted small"></div></div>
+    <p class="muted small center">Your file stays on your device. Nothing is uploaded to a server — even scanned papers are read (OCR) inside your browser.</p>
   </main>
 </section>
 
@@ -80,6 +93,22 @@
       </div>
     </div>
     <div id="preview-warning" class="warning hidden"></div>
+
+    <div class="card key-box">
+      <div class="key-head">
+        <h3>Answer key</h3>
+        <span id="key-status" class="key-status"></span>
+      </div>
+      <p class="muted small">Paste the key from WhatsApp or anywhere — e.g. <code>1-B 2-C 3-A</code>, <code>1) 2 2) 4</code>, <code>१-ब २-क</code> or just <code>BCAD…</code> — or upload the key file, or tap answers in the quick grid.</p>
+      <textarea id="key-text" rows="3" placeholder="1-B 2-C 3-A 4-D …"></textarea>
+      <div class="row gap wrap key-actions">
+        <button id="btn-key-apply" class="btn primary">Apply key</button>
+        <label class="btn">📎 Upload key file / photo<input type="file" id="key-file" accept=".pdf,.docx,.txt,image/*" hidden /></label>
+        <button id="btn-quick" class="btn">▦ Quick entry grid</button>
+      </div>
+      <div id="quick-grid" class="quick-grid hidden"></div>
+    </div>
+
     <div id="preview-list"></div>
   </main>
 </section>
@@ -94,7 +123,8 @@
         <option value="main">Language 1</option>
         <option value="alt">Language 2</option>
       </select>
-      <div class="timer-box">Time Left: <span id="timer">00:00:00</span></div>
+      <div class="timer-box"><span class="lbl-long">Time Left: </span><span id="timer">00:00:00</span></div>
+      <button id="btn-palette" class="palette-toggle" aria-label="Question palette">☰ <span id="pal-count"></span></button>
     </div>
   </header>
   <div class="exam-body">
@@ -107,16 +137,18 @@
       <div id="q-options" class="q-options"></div>
       <div class="q-actions">
         <div class="row gap">
-          <button id="btn-mark" class="btn purple">Mark for Review &amp; Next</button>
-          <button id="btn-clear" class="btn">Clear Response</button>
+          <button id="btn-mark" class="btn purple"><span class="lbl-long">Mark for Review &amp; Next</span><span class="lbl-short">Mark</span></button>
+          <button id="btn-clear" class="btn"><span class="lbl-long">Clear Response</span><span class="lbl-short">Clear</span></button>
         </div>
         <div class="row gap">
-          <button id="btn-prev" class="btn">← Previous</button>
-          <button id="btn-next" class="btn green">Save &amp; Next →</button>
+          <button id="btn-prev" class="btn">← <span class="lbl-long">Previous</span><span class="lbl-short">Prev</span></button>
+          <button id="btn-next" class="btn green"><span class="lbl-long">Save &amp; Next</span><span class="lbl-short">Save &amp; Next</span> →</button>
         </div>
       </div>
     </main>
-    <aside class="palette-panel">
+    <div id="drawer-backdrop" class="drawer-backdrop"></div>
+    <aside id="palette-panel" class="palette-panel">
+      <div class="drawer-head"><span class="drawer-grip"></span><strong>Questions</strong><button id="btn-drawer-close" class="btn" aria-label="Close">✕</button></div>
       <div class="legend">
         <div><span class="pill answered" id="c-answered">0</span> Answered</div>
         <div><span class="pill not-answered" id="c-not-answered">0</span> Not Answered</div>

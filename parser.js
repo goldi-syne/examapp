@@ -129,7 +129,10 @@
         .replace(/^(\d) (\d)(?: (\d))? ?([.)])(?=\s)/, (m, a, b, c, p) => a + b + (c || '') + p));
     lines = stripPageJunk(lines);
     if (Legacy) lines = Legacy.convertLines(lines);
+    // OCR / Unicode papers may number with Devanagari digits: "१२." and "(३)" → "12." and "(3)"
+    const dev = (t) => t.replace(/[०-९]/g, (d) => String(d.charCodeAt(0) - 0x966));
     return lines
+      .map((l) => l.replace(/^[०-९]{1,3}(?=\s*[.)])/, dev).replace(/\(\s*[१-८]\s*\)/g, dev))
       .map((l) => splitInlineOptions(l.replace(/[‘’]/g, "'").replace(/[“”]/g, '"')))
       .join('\n')
       .split('\n');
@@ -238,6 +241,12 @@
           continue;
         }
         // Numbering restarts at 1 early on: what came before was front matter after all.
+        // Also a second instruction block ("* OMR भरताना सूचना * 1. Roll No … 4.") before the real Q1.
+        if (num === 1 && cur && !om0 && !questions.length && cur.options.length < 2 && INSTR_RE.test(cur.text)) {
+          cur = { number: num, text: qm[3], options: [], answer: -1, explanation: '', style: families[0] };
+          mode = 'q';
+          continue;
+        }
         if (num === 1 && last > 1 && !om0 && questions.length < 10 && cur.options.length >= 2) {
           questions.length = 0;
           cur = { number: num, text: qm[3], options: [], answer: -1, explanation: '', style: families[0] };
@@ -340,7 +349,42 @@
     return meta;
   }
 
-  const api = { parseQuestions, detectMeta };
+  /*
+   * Reads a separately supplied answer key (pasted from WhatsApp, or a key file):
+   *   "1-B 2-C 3-A", "1) 2  2) 4", "Q1: A", "1. (c)", table rows "1  B",
+   *   Marathi/Hindi "१-ब", "1 - (क)", or a plain run "BCADBDAC..." / "2 3 1 4 ...".
+   * Returns { map: {questionNumber: optionIndex}, found }.
+   */
+  function parseAnswerKeyText(rawText, total) {
+    const text = String(rawText || '').replace(/[०-९]/g, (d) => String(d.charCodeAt(0) - 0x966));
+    const hindi = /[खगघ]/.test(text); // क ख ग घ (Hindi) vs अ ब क ड (Marathi)
+    const toIdx = (ch) => {
+      if (/[1-4]/.test(ch)) return +ch - 1;
+      if (/[a-d]/i.test(ch)) return ch.toLowerCase().charCodeAt(0) - 97;
+      if (hindi) return 'कखगघ'.indexOf(ch);
+      return 'अबकड'.indexOf(ch);
+    };
+    const map = {};
+    // number, then a separator (or just a space before a letter/bracket), then the answer
+    const re = /(?:^|[^\d])(?:Q\.?\s*)?(\d{1,3})\s*(?:[.):\-–=]+\s*|\s+(?=[A-Da-dअबकडखगघ(]))\(?\s*([A-Da-dअबकडखगघ1-4])\s*\)?(?=$|[^A-Za-z0-9ऀ-ॿ])/gmu;
+    let m;
+    while ((m = re.exec(text))) {
+      const n = +m[1], idx = toIdx(m[2]);
+      if (n >= 1 && idx >= 0 && (!total || n <= total + 5)) map[n] = idx;
+      re.lastIndex = m.index + m[0].length - 1 > re.lastIndex ? m.index + m[0].length - 1 : re.lastIndex;
+    }
+    // plain run of answers in order: "BCAD BDAC ..." or "2 3 1 4 ..."
+    if (total && Object.keys(map).length < total * 0.3) {
+      const letters = text.replace(/\b\d{2,}\b/g, ' ').match(/[A-Da-dअबकडखगघ1-4]/g) || [];
+      if (letters.length >= total * 0.8 && letters.length <= total * 1.1) {
+        for (const k in map) delete map[k];
+        letters.slice(0, total).forEach((ch, i) => { const idx = toIdx(ch); if (idx >= 0) map[i + 1] = idx; });
+      }
+    }
+    return { map, found: Object.keys(map).length };
+  }
+
+  const api = { parseQuestions, detectMeta, parseAnswerKeyText };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.QuestionParser = api;
 })(this);

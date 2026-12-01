@@ -16,7 +16,7 @@
   // Second-language option text, or '' when absent / identical (e.g. "iv iii i ii", "2100")
   const altOpt = (q, j) => (q.alt && q.alt.options[j] !== q.options[j] ? q.alt.options[j] : '');
 
-  let selectedFile = null;
+  let selectedFiles = [];  // one document, or several photos of the pages
   let parsed = [];        // questions shown on preview screen
   let S = null;           // active exam session
   let timerHandle = null;
@@ -31,9 +31,29 @@
   }
 
   /* ---------------- File reading ---------------- */
-  async function pdfToText(buf) {
+  // onProgress(message, fraction 0..1) – optional
+  async function pdfToText(buf, onProgress = () => {}) {
     if (!window.pdfjsLib) throw new Error('PDF reader failed to load. Check your internet connection.');
     const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    const text = await pdfTextLayer(pdf);
+    // scanned paper (pages are images): almost no text → read the pages with OCR
+    if (text.replace(/\s/g, '').length < 40 * pdf.numPages) {
+      return ocrPages(pdf.numPages, async (p) => {
+        const page = await pdf.getPage(p);
+        const viewport = page.getViewport({ scale: 2.2 });
+        const canvas = document.createElement('canvas');
+        canvas.width = viewport.width; canvas.height = viewport.height;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        page.cleanup();
+        return canvas;
+      }, onProgress, 'scanned page');
+    }
+    return text;
+  }
+
+  async function pdfTextLayer(pdf) {
     const pages = [];
     for (let p = 1; p <= pdf.numPages; p++) {
       const page = await pdf.getPage(p);
@@ -61,9 +81,54 @@
     return pages.join('\n');
   }
 
-  async function fileToText(file) {
+  /* ---------------- OCR (scanned papers & photos) ----------------
+     Tesseract.js runs inside the browser: the image never leaves the device. The engine and the
+     Marathi + English language data (~6 MB) are downloaded from the CDN once, then cached. */
+  const TESSERACT_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js';
+  const OCR_LANGS = 'mar+eng'; // the Marathi model also reads Hindi (same Devanagari script)
+  let tesseractLoading = null;
+  function loadTesseract() {
+    if (window.Tesseract) return Promise.resolve();
+    return (tesseractLoading = tesseractLoading || new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = TESSERACT_URL;
+      s.onload = resolve;
+      s.onerror = () => { tesseractLoading = null; reject(new Error('Could not download the OCR engine for scanned papers. Connect to the internet once and try again.')); };
+      document.head.appendChild(s);
+    }));
+  }
+
+  // getImage(n) → canvas / Blob for page n (1-based). Pages are read one at a time to save memory.
+  async function ocrPages(count, getImage, onProgress, what = 'page', langs = OCR_LANGS) {
+    onProgress('Downloading OCR engine (first time only)…', 0);
+    await loadTesseract();
+    let page = 1;
+    const worker = await Tesseract.createWorker(langs, 1, {
+      logger: (m) => {
+        if (m.status === 'recognizing text') onProgress(`Reading ${what} ${page} of ${count} (OCR)… ${Math.round(m.progress * 100)}%`, (page - 1 + m.progress) / count);
+        else if (/load|download|initializ/i.test(m.status)) onProgress('Preparing OCR (Marathi + English)…', 0);
+      },
+    });
+    try {
+      const out = [];
+      for (; page <= count; page++) {
+        onProgress(`Reading ${what} ${page} of ${count} (OCR)…`, (page - 1) / count);
+        const { data } = await worker.recognize(await getImage(page));
+        out.push(data.text);
+      }
+      onProgress('Done', 1);
+      return out.join('\n');
+    } finally {
+      await worker.terminate();
+    }
+  }
+
+  const isImage = (f) => /^image\//.test(f.type) || /\.(jpe?g|png|webp|bmp|gif)$/i.test(f.name);
+
+  async function fileToText(file, onProgress = () => {}) {
     const name = file.name.toLowerCase();
-    if (name.endsWith('.pdf')) return pdfToText(await file.arrayBuffer());
+    if (isImage(file)) return ocrPages(1, () => file, onProgress, 'photo');
+    if (name.endsWith('.pdf')) return pdfToText(await file.arrayBuffer(), onProgress);
     if (name.endsWith('.docx')) {
       if (!window.mammoth) throw new Error('Word reader failed to load. Check your internet connection.');
       const res = await mammoth.extractRawText({ arrayBuffer: await file.arrayBuffer() });
@@ -75,19 +140,28 @@
   }
 
   /* ---------------- Upload screen ---------------- */
-  function setFile(file) {
-    selectedFile = file;
-    $('file-name').textContent = file ? file.name : '';
-    $('btn-parse').disabled = !file;
-    $('upload-error').classList.add('hidden');
-    if (file && !$('exam-name').value) $('exam-name').value = file.name.replace(/\.[^.]+$/, '');
+  function setFile(files) {
+    files = files ? [...files] : [];
+    const err = $('upload-error');
+    err.classList.add('hidden');
+    if (files.length > 1 && !files.every(isImage)) {
+      err.textContent = 'Select one PDF / Word file, or several photos of the pages — not both.';
+      err.classList.remove('hidden');
+      files = [];
+    }
+    // photos: keep page order by file name (camera names are timestamps)
+    files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    selectedFiles = files;
+    $('file-name').textContent = files.length > 1 ? `${files.length} photos selected (${files[0].name} … ${files[files.length - 1].name})` : files[0] ? files[0].name : '';
+    $('btn-parse').disabled = !files.length;
+    if (files[0] && !$('exam-name').value) $('exam-name').value = files[0].name.replace(/\.[^.]+$/, '');
   }
 
-  $('file-input').addEventListener('change', (e) => setFile(e.target.files[0]));
+  $('file-input').addEventListener('change', (e) => setFile(e.target.files));
   const dz = $('dropzone');
   ['dragenter', 'dragover'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('drag'); }));
   ['dragleave', 'drop'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('drag'); }));
-  dz.addEventListener('drop', (e) => e.dataTransfer.files[0] && setFile(e.dataTransfer.files[0]));
+  dz.addEventListener('drop', (e) => e.dataTransfer.files.length && setFile(e.dataTransfer.files));
 
   $('btn-parse').addEventListener('click', async () => {
     const btn = $('btn-parse');
@@ -95,12 +169,29 @@
     err.classList.add('hidden');
     btn.disabled = true;
     btn.textContent = 'Reading paper…';
+    const prog = $('parse-progress');
+    let usedOcr = false;
+    const onProgress = (msg, frac) => {
+      usedOcr = true;
+      prog.classList.remove('hidden');
+      $('pp-text').textContent = msg;
+      $('pp-fill').style.width = Math.round((frac || 0) * 100) + '%';
+    };
     try {
-      const text = await fileToText(selectedFile);
-      if (!text.trim()) throw new Error('No text found in this file. It may be a scanned PDF (image). Scanned papers are not supported yet.');
+      const files = selectedFiles;
+      const text = files.length > 1
+        ? await ocrPages(files.length, (n) => files[n - 1], onProgress, 'photo')
+        : await fileToText(files[0], onProgress);
+      if (!text.trim()) throw new Error('No text found in this file. If it is a photo, take it again in good light, straight on and in focus.');
       parsed = QuestionParser.parseQuestions(text);
-      if (!parsed.length) throw new Error('Could not find any questions. Questions should be numbered (1. / Q1. / Q.1) with options (a) (b) (c) (d).');
+      if (!parsed.length) throw new Error('Could not find any questions. Questions should be numbered (1. / Q1. / Q.1) with options (a) (b) (c) (d).' +
+        (usedOcr ? ' For photos / scans: keep the whole page flat, bright and in focus.' : ''));
       applyPaperRules(QuestionParser.detectMeta(text), parsed.length);
+      // fresh answer-key panel for this paper
+      $('key-text').value = '';
+      $('quick-grid').classList.add('hidden');
+      const inPaper = parsed.filter((q) => q.answer >= 0).length;
+      keyStatus(inPaper ? `✓ ${inPaper} answers found in the paper itself.` : 'No answers in this paper — add the key to get scores.', inPaper ? 'good' : '');
       renderPreview();
       show('preview');
     } catch (e) {
@@ -109,8 +200,50 @@
     } finally {
       btn.disabled = false;
       btn.textContent = 'Convert to Exam →';
+      prog.classList.add('hidden');
     }
   });
+
+  /* ---------------- Exam presets ---------------- */
+  // Standard patterns (as of 2026). Exam bodies change these — every value stays editable.
+  const PRESETS = [
+    { id: 'mpsc', name: 'MPSC Group B/C', min: 60, plus: 1, minus: 0.25, note: 'MPSC combined prelims: 100 Q · 1 hr · +1 · −¼' },
+    { id: 'upsc', name: 'UPSC Prelims', min: 120, plus: 2, minus: 0.66, note: 'UPSC CSE prelims GS Paper I: 100 Q · 2 hr · +2 · −⅓' },
+    { id: 'ssc', name: 'SSC CGL', min: 60, plus: 2, minus: 0.5, note: 'SSC CGL Tier 1: 100 Q · 1 hr · +2 · −0.5' },
+    { id: 'ibps', name: 'IBPS PO', min: 60, plus: 1, minus: 0.25, note: 'IBPS PO prelims: 100 Q · 1 hr · +1 · −¼ (real exam also has sectional timers)' },
+    { id: 'police', name: 'Police Bharti', min: 90, plus: 1, minus: 0, note: 'Maharashtra Police Bharti written test: 100 Q · 1.5 hr · +1 · no negative' },
+    { id: 'talathi', name: 'Talathi', min: 120, plus: 2, minus: 0, note: 'Talathi Bharti: 100 Q · 2 hr · +2 · no negative' },
+  ];
+  const PRESET_KEY = 'examportal.preset';
+
+  function renderPresets(active) {
+    $('presets').innerHTML = [...PRESETS, { id: 'custom', name: 'Custom' }].map((p) =>
+      `<button type="button" class="chip ${p.id === active ? 'active' : ''}" data-preset="${p.id}">${p.name}</button>`).join('');
+    const p = PRESETS.find((x) => x.id === active);
+    $('preset-note').textContent = p ? `${p.note}. Check the latest official notification — you can change any value below.` : 'Set the time and marking yourself.';
+  }
+
+  function applyPreset(id) {
+    const p = PRESETS.find((x) => x.id === id);
+    if (p) {
+      $('dur-h').value = Math.floor(p.min / 60);
+      $('dur-m').value = p.min % 60;
+      $('marks-correct').value = p.plus;
+      $('marks-wrong').value = p.minus;
+    }
+    try { localStorage.setItem(PRESET_KEY, id); } catch (_) {}
+    renderPresets(id);
+  }
+
+  $('presets').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-preset]');
+    if (b) applyPreset(b.dataset.preset);
+  });
+  // editing a value by hand switches the pattern to Custom
+  ['dur-h', 'dur-m', 'marks-correct', 'marks-wrong'].forEach((id) =>
+    $(id).addEventListener('input', () => { try { localStorage.setItem(PRESET_KEY, 'custom'); } catch (_) {} renderPresets('custom'); }));
+  // start with the pattern used last time (MPSC by default)
+  applyPreset((() => { try { return localStorage.getItem(PRESET_KEY); } catch (_) { return null; } })() || 'mpsc');
 
   // Use the rules printed on the paper (time, total marks, negative marking) when found.
   let detectedNote = '';
@@ -130,12 +263,14 @@
       found.push(`${meta.negative === 0.25 ? '¼' : '⅓'} negative marking`);
     }
     detectedNote = found.length ? `Read from the paper: ${found.join(', ')}. ` : '';
+    if (found.length) renderPresets('custom'); // the paper's own rules replace the preset
   }
 
   /* ---------------- Preview screen ---------------- */
   function renderPreview() {
     renderPreviewSummary();
     renderPreviewList();
+    if (!$('quick-grid').classList.contains('hidden')) renderQuickGrid();
   }
 
   // Summary + warnings only (cheap; used when an answer is picked so the list keeps its scroll)
@@ -187,6 +322,81 @@
     e.target.closest('.pq').querySelectorAll('ul.plain li').forEach((li, j) => li.classList.toggle('correct', j === parsed[+i].answer));
     renderPreviewSummary();
   });
+  /* ---------------- Answer key: paste, file, quick grid ---------------- */
+  function setAnswer(i, idx) {
+    parsed[i].answer = idx;
+    const card = $('preview-list').children[i];
+    if (card) {
+      card.querySelectorAll('ul.plain li').forEach((li, j) => li.classList.toggle('correct', j === idx));
+      const sel = card.querySelector('select[data-ans]');
+      if (sel) sel.value = String(idx);
+    }
+    const row = $('quick-grid').querySelector(`[data-qrow="${i}"]`);
+    if (row) row.querySelectorAll('button').forEach((b) => b.classList.toggle('on', +b.dataset.opt === idx));
+  }
+
+  function applyKeyText(text, source) {
+    const { map, found } = QuestionParser.parseAnswerKeyText(text, parsed.length);
+    if (!found) {
+      keyStatus(`Couldn't read any answers from the ${source}. Use a format like 1-B 2-C 3-A.`, 'bad');
+      return;
+    }
+    // match by the paper's own question numbers (fall back to position)
+    const byNumber = parsed.some((q) => map[q.number] !== undefined);
+    let matched = 0;
+    parsed.forEach((q, i) => {
+      const idx = map[byNumber ? q.number : i + 1];
+      if (idx !== undefined && idx < q.options.length) { setAnswer(i, idx); matched++; }
+    });
+    renderPreviewSummary();
+    const total = parsed.filter((q) => q.answer >= 0).length;
+    keyStatus(`✓ ${matched} answers applied from the ${source} · ${total} of ${parsed.length} questions now have answers` +
+      (total < parsed.length ? ` (${parsed.length - total} missing)` : '') + '.', matched ? 'good' : 'bad');
+  }
+
+  function keyStatus(msg, kind) {
+    const el = $('key-status');
+    el.textContent = msg;
+    el.className = 'key-status ' + (kind || '');
+  }
+
+  $('btn-key-apply').addEventListener('click', () => applyKeyText($('key-text').value, 'pasted key'));
+  $('key-file').addEventListener('change', async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    keyStatus('Reading key file…');
+    try {
+      if (isImage(f)) {
+        // photo of a key: read it as English and as Marathi+English, keep the better reading
+        // (the Marathi model sometimes reads a Latin "C" as "९")
+        const reads = [];
+        for (const langs of ['eng', OCR_LANGS]) reads.push(await ocrPages(1, () => f, (msg) => keyStatus(msg), 'key photo', langs));
+        const score = (t) => QuestionParser.parseAnswerKeyText(t, parsed.length).found;
+        applyKeyText(reads.reduce((a, b) => (score(b) > score(a) ? b : a)), 'key photo');
+      } else applyKeyText(await fileToText(f, (msg) => keyStatus(msg)), 'key file');
+    }
+    catch (err) { keyStatus(err.message || String(err), 'bad'); }
+    e.target.value = '';
+  });
+
+  function renderQuickGrid() {
+    $('quick-grid').innerHTML = parsed.map((q, i) => `
+      <div class="qrow" data-qrow="${i}"><span class="qn">${i + 1}</span>${q.options.map((_, j) =>
+        `<button class="${q.answer === j ? 'on' : ''}" data-opt="${j}" title="Q${i + 1}: answer ${label(q, j)}">${label(q, j)}</button>`).join('')}</div>`).join('');
+  }
+  $('btn-quick').addEventListener('click', () => {
+    const g = $('quick-grid');
+    if (g.classList.contains('hidden')) renderQuickGrid();
+    g.classList.toggle('hidden');
+  });
+  $('quick-grid').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-opt]');
+    if (!b) return;
+    const i = +b.closest('[data-qrow]').dataset.qrow, j = +b.dataset.opt;
+    setAnswer(i, parsed[i].answer === j ? -1 : j); // tap again to clear
+    renderPreviewSummary();
+  });
+
   $('btn-back').addEventListener('click', () => show('upload'));
   $('btn-start').addEventListener('click', () => startExam(parsed));
 
@@ -250,6 +460,7 @@
     if (!S.qTime) S.qTime = S.questions.map(() => 0);
     S.lastSwitch = Date.now(); // time while the page was closed is not counted
     show('exam');
+    drawer(false);
     renderQuestion();
     clearInterval(timerHandle);
     tick();
@@ -321,6 +532,7 @@
     pending = -1;
     save();
     renderQuestion();
+    if (window.scrollY > 60) window.scrollTo(0, 0); // a new question starts at the top
   }
 
   $('btn-next').addEventListener('click', () => {
@@ -352,7 +564,7 @@
   });
   $('palette').addEventListener('click', (e) => {
     const i = e.target.dataset.q;
-    if (i !== undefined) goTo(+i);
+    if (i !== undefined) { goTo(+i); drawer(false); }
   });
 
   function counts() {
@@ -366,7 +578,53 @@
       `<button class="pill ${s} ${i === S.current ? 'current' : ''}" data-q="${i}">${i + 1}</button>`).join('');
     const c = counts();
     Object.keys(c).forEach((k) => ($('c-' + k).textContent = c[k]));
+    $('pal-count').textContent = `${S.current + 1}/${S.questions.length}`;
   }
+
+  /* ---------------- Mobile: palette drawer, swipe, keys ---------------- */
+  function drawer(open) {
+    $('palette-panel').classList.toggle('open', open);
+    $('drawer-backdrop').classList.toggle('open', open);
+  }
+  $('btn-palette').addEventListener('click', () => drawer(true));
+  $('btn-drawer-close').addEventListener('click', () => drawer(false));
+  $('drawer-backdrop').addEventListener('click', () => drawer(false));
+
+  // Swipe / arrow keys move like Save & Next / Previous, keeping a newly picked option.
+  function step(dir) {
+    if (!S || S.submitted) return;
+    const i = S.current;
+    if (dir < 0) { goTo(i - 1); return; }
+    if (i >= S.questions.length - 1) return;
+    if (currentChoice() !== S.responses[i]) $('btn-next').click(); // newly picked → save it
+    else goTo(i + 1);
+  }
+  let touch = null;
+  const qPanel = document.querySelector('.q-panel');
+  qPanel.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1 || e.target.closest('.q-actions')) { touch = null; return; }
+    touch = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
+  }, { passive: true });
+  qPanel.addEventListener('touchend', (e) => {
+    if (!touch) return;
+    const dx = e.changedTouches[0].clientX - touch.x, dy = e.changedTouches[0].clientY - touch.y;
+    const quick = Date.now() - touch.t < 700;
+    touch = null;
+    if (quick && Math.abs(dx) > 70 && Math.abs(dx) > 1.8 * Math.abs(dy)) step(dx < 0 ? 1 : -1);
+  }, { passive: true });
+  // Keyboard: ← → move, 1-4 or a-d pick an option
+  document.addEventListener('keydown', (e) => {
+    if (!S || S.submitted || !$('screen-exam').classList.contains('active') || !$('modal').classList.contains('hidden')) return;
+    if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) && e.target.type !== 'radio') return;
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.key === 'ArrowRight') { e.preventDefault(); step(1); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
+    else if (/^[1-8a-h]$/i.test(e.key)) {
+      const j = /\d/.test(e.key) ? +e.key - 1 : e.key.toLowerCase().charCodeAt(0) - 97;
+      const inp = document.querySelector(`#q-options input[value="${j}"]`);
+      if (inp) { e.preventDefault(); inp.click(); }
+    }
+  });
 
   $('btn-submit').addEventListener('click', () => {
     const c = counts();
@@ -377,6 +635,7 @@
       <tr><td>Marked for review</td><td>${c.marked + c['answered-marked']}</td></tr>
       <tr><td>Not visited</td><td>${c['not-visited']}</td></tr>
     </table>`;
+    drawer(false);
     $('modal').classList.remove('hidden');
   });
   $('modal-cancel').addEventListener('click', () => $('modal').classList.add('hidden'));
@@ -531,6 +790,31 @@
   window.addEventListener('beforeunload', (e) => {
     if (S && !S.submitted && $('screen-exam').classList.contains('active')) { e.preventDefault(); e.returnValue = ''; }
   });
+
+  /* ---------------- Installable app (PWA) ---------------- */
+  // (only when served over http/https – opened from disk, browsers block manifests and workers)
+  if (/^https?:$/.test(location.protocol)) {
+    const link = document.createElement('link');
+    link.rel = 'manifest'; link.href = 'manifest.webmanifest';
+    document.head.appendChild(link);
+  }
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+    window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  }
+  let installEvt = null;
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    installEvt = e;
+    $('btn-install').classList.remove('hidden');
+  });
+  $('btn-install').addEventListener('click', async () => {
+    if (!installEvt) return;
+    installEvt.prompt();
+    await installEvt.userChoice.catch(() => {});
+    installEvt = null;
+    $('btn-install').classList.add('hidden');
+  });
+  window.addEventListener('appinstalled', () => $('btn-install').classList.add('hidden'));
 
   restore();
 })();
